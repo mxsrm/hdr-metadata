@@ -9,9 +9,12 @@
 //! guarantee their sizes as part of its public ABI, so these declarations need
 //! review when changing the supported FFmpeg version.
 
-use std::{error::Error, mem::size_of, ptr};
+use std::error::Error;
+use std::mem::size_of;
+use std::ptr;
 
-use ffmpeg_next::{ffi, frame, util::frame::side_data::Type};
+use ffmpeg_next::util::frame::side_data::Type;
+use ffmpeg_next::{ffi, frame};
 
 /// A metadata or probing result with a dynamically typed error.
 ///

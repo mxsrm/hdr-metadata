@@ -26,7 +26,10 @@ mod encoder;
 mod metadata;
 mod probe;
 
-use std::{error::Error, num::NonZeroUsize, path::PathBuf, process};
+use std::error::Error;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::process;
 
 use clap::{Arg, Command, value_parser};
 

@@ -1,0 +1,2 @@
+# Names that need no backticks in documentation.
+doc-valid-idents = ["FFmpeg", "MaxCLL", "MaxFALL", ".."]

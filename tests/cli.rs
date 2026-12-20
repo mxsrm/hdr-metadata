@@ -38,7 +38,7 @@ mastering-display=G(0.1700,0.7970)B(0.1310,0.0460)R(0.7080,0.2920)WP(0.3127,0.32
 fn shows_why_a_file_cannot_be_read() {
     let output = hdr_metadata(&["missing.mkv"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("missing.mkv: No such file or directory"), "{message}");
 }

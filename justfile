@@ -13,6 +13,14 @@ check: clippy test
 test:
     cargo test --locked --all-targets
 
+# Check dependencies for advisories, licenses, and sources. Needs network access.
+deny:
+    cargo deny --locked check
+
+# Check everything in Cargo.lock for advisories. Needs network access.
+audit:
+    cargo audit --deny warnings
+
 build:
     cargo build --release --locked
 

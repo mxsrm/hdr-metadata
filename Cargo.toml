@@ -3,6 +3,9 @@ name = "hdr-metadata"
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
+repository = "https://github.com/mxsrm/hdr-metadata"
+license = "MIT"
+description = "Extract static HDR10 metadata and print x265 / SVT-AV1 parameters"
 
 [dependencies]
 anyhow = "1.0.105"

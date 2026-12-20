@@ -1,0 +1,25 @@
+# Configuration for `cargo deny check`, run by `just deny`.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# Also report unmaintained crates that are only indirect dependencies.
+unmaintained = "all"
+# Fail once an exception in `ignore` is no longer needed, so that it gets removed.
+unused-ignored-advisory = "deny"
+
+[licenses]
+# Permissive licenses that are compatible with distributing binaries under MIT.
+# Crates that offer a choice of licenses need only one of them to be listed.
+allow = ["MIT", "Unicode-3.0"]
+
+[bans]
+wildcards = "deny"
+multiple-versions = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

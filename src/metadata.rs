@@ -1,259 +1,302 @@
-//! Stores static HDR10 metadata and reads FFmpeg frame side data.
-//!
-//! Chromaticity uses dimensionless CIE 1931 x/y coordinates; luminance uses
-//! cd/m². [`HdrMetadata::update_from_frame`] keeps the first complete mastering
-//! display and the first content-light record found during a scan.
-//!
-//! The private C structures mirror `libavutil/mastering_display_metadata.h`.
-//! Their layout must match the linked FFmpeg installation. FFmpeg does not
-//! guarantee their sizes as part of its public ABI, so these declarations need
-//! review when changing the supported FFmpeg version.
+//! Static HDR10 metadata and its representation in the output of `ffprobe`.
 
-use std::error::Error;
-use std::mem::size_of;
-use std::ptr;
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
-use ffmpeg_next::util::frame::side_data::Type;
-use ffmpeg_next::{ffi, frame};
-
-/// A metadata or probing result with a dynamically typed error.
-///
-/// Allows FFmpeg failures and payload-validation errors to propagate through
-/// the same result type.
-pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-/// A dimensionless CIE 1931 chromaticity coordinate pair.
-///
-/// Coordinates are stored without range validation. [`Default::default`]
-/// produces `(0.0, 0.0)`, which does not represent missing metadata.
-#[derive(Debug, Clone, Copy)]
-pub struct Point {
-    /// The x chromaticity coordinate.
-    pub x: f64,
-    /// The y chromaticity coordinate.
-    pub y: f64,
-}
-
-/// The display color volume used to master the content.
-///
-/// Created from FFmpeg metadata only when both its primary-coordinate and
-/// luminance flags are set. The named fields avoid exposing FFmpeg's array order
-/// to the encoder formatters.
-#[derive(Debug, Clone)]
-pub struct MasteringDisplay {
-    /// The red primary chromaticity.
-    pub red: Point,
-    /// The green primary chromaticity.
-    pub green: Point,
-    /// The blue primary chromaticity.
-    pub blue: Point,
-    /// The mastering display white-point chromaticity.
-    pub white: Point,
-    /// The minimum mastering display luminance, in cd/m².
-    pub min_luminance: f64,
-    /// The maximum mastering display luminance, in cd/m².
-    pub max_luminance: f64,
-}
-
-/// Content light levels used by static HDR10 metadata.
-#[derive(Debug, Clone, Copy)]
-pub struct ContentLight {
-    /// The maximum content light level (MaxCLL), in cd/m².
-    pub max_cll: u32,
-    /// The maximum frame-average light level (MaxFALL), in cd/m².
-    pub max_fall: u32,
-}
-
-/// Color properties and static HDR10 records accumulated while scanning frames.
-///
-/// Use [`Self::empty`] for a scan that starts without stream color properties.
-/// The derived [`Default`] instead initializes the color strings to empty
-/// strings, which are not the `"unknown"` sentinel used by the frame updater.
-#[derive(Debug, Default)]
-pub struct HdrMetadata {
-    /// The matrix coefficients, represented by an FFmpeg debug name.
-    pub color_space: String,
-    /// The color primaries, represented by an FFmpeg debug name.
-    pub color_primaries: String,
-    /// The transfer characteristic, represented by an FFmpeg debug name.
-    pub color_transfer: String,
-    /// The first complete mastering-display record, if found.
-    pub mastering: Option<MasteringDisplay>,
-    /// The first content-light record, if found.
-    pub cll: Option<ContentLight>,
-    /// The number of frames passed to the updater, including a failing update.
-    pub frames_scanned: usize,
-}
-
-use std::os::raw::{c_int, c_uint};
-
-/// The native mastering-display payload from FFmpeg's HDR metadata header.
-///
-/// `repr(C)` preserves field ordering and native C alignment. All fields are
-/// integers or [`ffi::AVRational`] values; no Rust references are stored here.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct AVMasteringDisplayMetadata {
-    /// Chromaticity pairs in FFmpeg order: red, green, blue.
-    display_primaries: [[ffi::AVRational; 2]; 3],
-    /// The white-point chromaticity pair.
-    white_point: [ffi::AVRational; 2],
-    /// The minimum luminance rational, in cd/m².
-    min_luminance: ffi::AVRational,
-    /// The maximum luminance rational, in cd/m².
-    max_luminance: ffi::AVRational,
-    /// A nonzero value marks primaries and white point as present.
-    has_primaries: c_int,
-    /// A nonzero value marks both luminance values as present.
-    has_luminance: c_int,
-}
-
-/// The native content-light payload from FFmpeg's HDR metadata header.
-///
-/// Field names follow the C header to make layout review straightforward.
-#[repr(C)]
-#[derive(Clone, Copy)]
-#[allow(non_snake_case)]
-struct AVContentLightMetadata {
-    /// The maximum content light level, in cd/m².
-    MaxCLL: c_uint,
-    /// The maximum frame-average light level, in cd/m².
-    MaxFALL: c_uint,
-}
-
-/// Converts a native FFmpeg rational to a floating-point value.
-///
-/// # Errors
-///
-/// Returns an error if the denominator is zero. Negative values are accepted.
-fn rational(r: ffi::AVRational) -> Result<f64> {
-    if r.den == 0 {
-        return Err("Invalid HDR rational: zero denominator".into());
-    }
-    Ok(f64::from(r.num) / f64::from(r.den))
-}
-
-/// Converts a pair of native rationals to chromaticity coordinates.
-///
-/// # Errors
-///
-/// Returns an error if either coordinate has a zero denominator.
-fn point(p: [ffi::AVRational; 2]) -> Result<Point> {
-    Ok(Point {
-        x: rational(p[0])?,
-        y: rational(p[1])?,
-    })
-}
-
-/// Copies a native payload without requiring its buffer to be aligned for `T`.
-///
-/// # Errors
-///
-/// Returns an error when `bytes` is shorter than the native size of `T`.
-///
-/// # Safety
-///
-/// If the buffer is large enough, its first `size_of::<T>()` bytes must represent
-/// a valid `T`, including any validity requirements of its fields. The payload
-/// layout and native byte order must match `T`. `Copy` alone does not establish
-/// these requirements.
-unsafe fn read_payload<T: Copy>(bytes: &[u8]) -> Result<T> {
-    if bytes.len() < size_of::<T>() {
-        return Err("Truncated FFmpeg HDR side data".into());
-    }
-    // SAFETY: the length check makes the entire read fall within the live slice.
-    // read_unaligned removes the alignment requirement. The caller guarantees
-    // a valid T representation, and Copy prevents duplicating owned resources.
-    Ok(unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<T>()) })
+/// The static HDR10 metadata of a video.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct HdrMetadata {
+    /// The color properties, which are also present in SDR videos.
+    pub(crate) color: Color,
+    /// The display used to master the video.
+    pub(crate) mastering_display: Option<MasteringDisplay>,
+    /// The light levels of the content.
+    pub(crate) content_light: Option<ContentLight>,
+    /// The number of frames examined to find the metadata.
+    pub(crate) frames_scanned: usize,
 }
 
 impl HdrMetadata {
-    /// Accumulates color properties and static HDR10 records from a video frame.
+    /// Returns `true` once there is nothing left to look for.
+    const fn is_complete(&self) -> bool {
+        self.mastering_display.is_some() && self.content_light.is_some()
+    }
+
+    /// Adds the metadata of the next frame. Earlier frames take precedence.
+    fn add_frame(&mut self, frame: Frame) {
+        self.frames_scanned += 1;
+        self.color = std::mem::take(&mut self.color).or(frame.color);
+        for side_data in frame.side_data {
+            match side_data {
+                SideData::MasteringDisplay(display) => {
+                    self.mastering_display = self.mastering_display.or_else(|| display.complete());
+                }
+                SideData::ContentLight(light) => {
+                    self.content_light.get_or_insert(light);
+                }
+                SideData::Other => {}
+            }
+        }
+    }
+}
+
+/// Color properties by the names that FFmpeg uses, or `None` if unspecified.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct Color {
+    /// The matrix coefficients, such as `bt2020nc`.
+    #[serde(rename = "color_space")]
+    pub(crate) space: Option<String>,
+    /// The color primaries, such as `bt2020`.
+    #[serde(rename = "color_primaries")]
+    pub(crate) primaries: Option<String>,
+    /// The transfer characteristics, such as `smpte2084`.
+    #[serde(rename = "color_transfer")]
+    pub(crate) transfer: Option<String>,
+}
+
+impl Color {
+    /// Replaces unspecified properties with those of `other`.
+    fn or(self, other: Self) -> Self {
+        Self {
+            space: self.space.or(other.space),
+            primaries: self.primaries.or(other.primaries),
+            transfer: self.transfer.or(other.transfer),
+        }
+    }
+}
+
+/// The color volume of the display used to master a video.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MasteringDisplay {
+    pub(crate) red: Chromaticity,
+    pub(crate) green: Chromaticity,
+    pub(crate) blue: Chromaticity,
+    pub(crate) white_point: Chromaticity,
+    /// The minimum luminance in cd/m².
+    pub(crate) min_luminance: f64,
+    /// The maximum luminance in cd/m².
+    pub(crate) max_luminance: f64,
+}
+
+/// CIE 1931 chromaticity coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Chromaticity {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+}
+
+/// The light levels of a video in cd/m².
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct ContentLight {
+    /// The maximum content light level (MaxCLL).
+    #[serde(rename = "max_content")]
+    pub(crate) max_cll: u32,
+    /// The maximum frame-average light level (MaxFALL).
+    #[serde(rename = "max_average")]
+    pub(crate) max_fall: u32,
+}
+
+/// The JSON output of `ffprobe -show_streams -show_frames`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ProbeOutput {
+    #[serde(default)]
+    streams: Vec<Color>,
+    #[serde(default)]
+    frames: Vec<Frame>,
+}
+
+impl ProbeOutput {
+    /// Combines the metadata of the stream and its frames.
     ///
-    /// Increments the scan count before reading side data. Color properties are
-    /// replaced only when their string is exactly `"unknown"`. Existing HDR
-    /// records are retained; unrelated side-data types are ignored.
-    ///
-    /// A mastering-display record is accepted only when both presence flags are
-    /// set. Incomplete records are skipped so a later frame can provide one.
+    /// Frames are examined in order until the metadata is complete.
     ///
     /// # Errors
     ///
-    /// Returns an error for a truncated recognized payload or a zero denominator
-    /// in an accepted mastering-display record. Earlier updates to the scan count,
-    /// color properties, or metadata are not rolled back on failure.
-    pub fn update_from_frame(&mut self, frame: &frame::Video) -> Result<()> {
-        self.frames_scanned += 1;
-        if self.color_space == "unknown" {
-            self.color_space = format!("{:?}", frame.color_space());
-        }
-        if self.color_primaries == "unknown" {
-            self.color_primaries = format!("{:?}", frame.color_primaries());
-        }
-        if self.color_transfer == "unknown" {
-            self.color_transfer = format!("{:?}", frame.color_transfer_characteristic());
-        }
-        if self.mastering.is_none() {
-            if let Some(side) = frame.side_data(Type::MasteringDisplayMetadata) {
-                // SAFETY: this FFmpeg side-data tag identifies the native mastering
-                // payload. The mirrored C layout must match the linked library, and
-                // its integer/rational fields permit every initialized bit pattern.
-                let raw: AVMasteringDisplayMetadata = unsafe { read_payload(side.data())? };
-                // FFmpeg orders primaries red, green, blue.
-                if raw.has_primaries != 0 && raw.has_luminance != 0 {
-                    self.mastering = Some(MasteringDisplay {
-                        red: point(raw.display_primaries[0])?,
-                        green: point(raw.display_primaries[1])?,
-                        blue: point(raw.display_primaries[2])?,
-                        white: point(raw.white_point)?,
-                        min_luminance: rational(raw.min_luminance)?,
-                        max_luminance: rational(raw.max_luminance)?,
-                    });
-                }
+    /// Returns an error if there is no stream or no frame.
+    pub(crate) fn into_metadata(self) -> Result<HdrMetadata> {
+        let color = self.streams.into_iter().next().context("no video stream found")?;
+        let mut metadata = HdrMetadata {
+            color,
+            ..HdrMetadata::default()
+        };
+        for frame in self.frames {
+            metadata.add_frame(frame);
+            if metadata.is_complete() {
+                break;
             }
         }
-        if self.cll.is_none() {
-            if let Some(side) = frame.side_data(Type::ContentLightLevel) {
-                // SAFETY: this tag identifies the native content-light payload. Its
-                // mirrored C layout must match the linked library, and both unsigned
-                // fields permit every initialized bit pattern.
-                let raw: AVContentLightMetadata = unsafe { read_payload(side.data())? };
-                self.cll = Some(ContentLight {
-                    max_cll: raw.MaxCLL,
-                    max_fall: raw.MaxFALL,
-                });
-            }
+        if metadata.frames_scanned == 0 {
+            bail!("no video frame could be decoded");
         }
-        Ok(())
-    }
-
-    /// Returns whether both static HDR10 records have been found.
-    ///
-    /// Color properties and scan count do not affect completeness. This does not
-    /// classify the input's transfer function or detect dynamic HDR metadata.
-    pub fn complete(&self) -> bool {
-        self.mastering.is_some() && self.cll.is_some()
+        Ok(metadata)
     }
 }
 
-impl Default for Point {
-    /// Returns zero chromaticity coordinates.
-    fn default() -> Self {
-        Self { x: 0.0, y: 0.0 }
+#[derive(Debug, Deserialize)]
+struct Frame {
+    #[serde(flatten)]
+    color: Color,
+    #[serde(default, rename = "side_data_list")]
+    side_data: Vec<SideData>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "side_data_type")]
+enum SideData {
+    #[serde(rename = "Mastering display metadata")]
+    MasteringDisplay(PartialMasteringDisplay),
+    #[serde(rename = "Content light level metadata")]
+    ContentLight(ContentLight),
+    #[serde(other)]
+    Other,
+}
+
+/// A mastering display as reported by `ffprobe`.
+///
+/// Videos may specify only the chromaticities or only the luminance. `ffprobe`
+/// leaves out the other fields in that case.
+#[derive(Debug, Deserialize)]
+struct PartialMasteringDisplay {
+    red_x: Option<Rational>,
+    red_y: Option<Rational>,
+    green_x: Option<Rational>,
+    green_y: Option<Rational>,
+    blue_x: Option<Rational>,
+    blue_y: Option<Rational>,
+    white_point_x: Option<Rational>,
+    white_point_y: Option<Rational>,
+    min_luminance: Option<Rational>,
+    max_luminance: Option<Rational>,
+}
+
+impl PartialMasteringDisplay {
+    /// Returns the mastering display if all of its fields are present.
+    fn complete(&self) -> Option<MasteringDisplay> {
+        let point = |x: Option<Rational>, y: Option<Rational>| Some(Chromaticity { x: x?.0, y: y?.0 });
+        Some(MasteringDisplay {
+            red: point(self.red_x, self.red_y)?,
+            green: point(self.green_x, self.green_y)?,
+            blue: point(self.blue_x, self.blue_y)?,
+            white_point: point(self.white_point_x, self.white_point_y)?,
+            min_luminance: self.min_luminance?.0,
+            max_luminance: self.max_luminance?.0,
+        })
     }
 }
 
-impl HdrMetadata {
-    /// Returns an unscanned record with color properties set to `"unknown"`.
-    ///
-    /// Both HDR records are absent and the frame count is zero. Unlike the derived
-    /// [`Default`], these color strings can be filled from frame properties.
-    pub fn empty() -> Self {
-        Self {
-            color_space: "unknown".into(),
-            color_primaries: "unknown".into(),
-            color_transfer: "unknown".into(),
-            ..Self::default()
+/// The value of a fraction, which `ffprobe` writes as `"34000/50000"`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+struct Rational(f64);
+
+impl TryFrom<String> for Rational {
+    type Error = anyhow::Error;
+
+    fn try_from(fraction: String) -> Result<Self> {
+        let parse = || {
+            let (numerator, denominator) = fraction.split_once('/')?;
+            let (numerator, denominator): (i32, i32) = (numerator.parse().ok()?, denominator.parse().ok()?);
+            (denominator != 0).then(|| Self(f64::from(numerator) / f64::from(denominator)))
+        };
+        parse().with_context(|| format!("invalid fraction '{fraction}'"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MASTERING_DISPLAY: &str = r#"{
+        "side_data_type": "Mastering display metadata",
+        "red_x": "35400/50000", "red_y": "14600/50000",
+        "green_x": "8500/50000", "green_y": "39850/50000",
+        "blue_x": "6550/50000", "blue_y": "2300/50000",
+        "white_point_x": "15635/50000", "white_point_y": "16450/50000",
+        "min_luminance": "50/10000", "max_luminance": "10000000/10000"
+    }"#;
+    const CONTENT_LIGHT: &str =
+        r#"{"side_data_type": "Content light level metadata", "max_content": 1000, "max_average": 400}"#;
+
+    /// Returns the metadata of a video with one entry in `frames` per frame.
+    fn metadata(stream: &str, frames: &[&str]) -> Result<HdrMetadata> {
+        let json = format!(r#"{{"streams": [{stream}], "frames": [{}]}}"#, frames.join(","));
+        serde_json::from_str::<ProbeOutput>(&json)?.into_metadata()
+    }
+
+    fn frame(side_data: &[&str]) -> String {
+        format!(r#"{{"side_data_list": [{}]}}"#, side_data.join(","))
+    }
+
+    #[test]
+    fn collects_metadata_until_it_is_complete() {
+        let frames = [
+            frame(&[r#"{"side_data_type": "H.26[45] User Data Unregistered SEI message"}"#]),
+            frame(&[MASTERING_DISPLAY]),
+            frame(&[CONTENT_LIGHT]),
+            frame(&[r#"{"side_data_type": "Content light level metadata", "max_content": 1, "max_average": 1}"#]),
+        ];
+        let metadata = metadata("{}", &frames.each_ref().map(String::as_str)).unwrap();
+        assert_eq!(metadata.frames_scanned, 3);
+        assert_eq!(
+            metadata.content_light,
+            Some(ContentLight {
+                max_cll: 1000,
+                max_fall: 400
+            })
+        );
+        assert_eq!(
+            metadata.mastering_display,
+            Some(MasteringDisplay {
+                red: Chromaticity { x: 0.708, y: 0.292 },
+                green: Chromaticity { x: 0.17, y: 0.797 },
+                blue: Chromaticity { x: 0.131, y: 0.046 },
+                white_point: Chromaticity { x: 0.3127, y: 0.329 },
+                min_luminance: 0.005,
+                max_luminance: 1000.0,
+            })
+        );
+    }
+
+    #[test]
+    fn frames_provide_color_properties_missing_from_the_stream() {
+        let metadata = metadata(
+            r#"{"color_space": "bt709"}"#,
+            &[r#"{"color_space": "bt2020nc", "color_transfer": "smpte2084"}"#],
+        )
+        .unwrap();
+        assert_eq!(metadata.color.space.as_deref(), Some("bt709"));
+        assert_eq!(metadata.color.primaries, None);
+        assert_eq!(metadata.color.transfer.as_deref(), Some("smpte2084"));
+    }
+
+    #[test]
+    fn ignores_incomplete_mastering_displays() {
+        let luminance_only = r#"{"side_data_type": "Mastering display metadata",
+            "min_luminance": "50/10000", "max_luminance": "10000000/10000"}"#;
+        let incomplete = metadata("{}", &[&frame(&[luminance_only])]).unwrap();
+        assert_eq!(incomplete.mastering_display, None);
+        let later = metadata("{}", &[&frame(&[luminance_only]), &frame(&[MASTERING_DISPLAY])]).unwrap();
+        assert!(later.mastering_display.is_some());
+    }
+
+    #[test]
+    fn requires_a_stream_and_a_frame() {
+        let error = |json| {
+            serde_json::from_str::<ProbeOutput>(json)
+                .unwrap()
+                .into_metadata()
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(error("{}"), "no video stream found");
+        assert_eq!(error(r#"{"streams": [{}]}"#), "no video frame could be decoded");
+    }
+
+    #[test]
+    fn rejects_invalid_fractions() {
+        for fraction in ["", "1", "1/0", "a/b", "1/2/3"] {
+            assert!(Rational::try_from(fraction.to_owned()).is_err(), "{fraction:?}");
         }
+        assert_eq!(Rational::try_from("-1/4".to_owned()).unwrap(), Rational(-0.25));
     }
 }

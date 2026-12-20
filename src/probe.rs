@@ -1,87 +1,54 @@
-//! Demuxes and decodes video in process to find static HDR10 metadata.
-//!
-//! FFmpeg selects the best video stream. Only that stream's packets are sent to
-//! its decoder; frames are scanned until both records are found or the limit is
-//! reached. Decoder-owned frames are reused after their metadata has been copied.
+//! Reading the metadata of a video with `ffprobe`.
 
+use std::io;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
-use ffmpeg_next::{codec, format, frame, media};
+use anyhow::{Context, Result, ensure};
 
-use crate::metadata::{HdrMetadata, Result};
+use crate::metadata::{HdrMetadata, ProbeOutput};
 
-/// Opens a video and scans decoded frames for static HDR10 metadata.
+/// Reads the static HDR10 metadata of the first video stream.
 ///
-/// `max_frames` limits decoded frames, not packets. Scanning can stop earlier
-/// when [`HdrMetadata::complete`] is true. The CLI requires a positive limit;
-/// a direct call with zero still processes the first available decoded frame.
-///
-/// Initial color names come from the decoder's stream properties. FFmpeg logging
-/// is set process-wide to errors only; the previous log level is not restored.
-/// Missing HDR records are returned as `None`, not as a probing error.
+/// Encoders usually attach the metadata to the first frame, but at most
+/// `max_frames` frames are decoded to find it. Cover images are not considered
+/// video streams. Damaged frames are skipped.
 ///
 /// # Errors
 ///
-/// Returns an error when FFmpeg initialization, opening the input, finding a
-/// video stream, opening its decoder, sending packets, signaling end of input,
-/// or parsing recognized HDR side data fails. Also returns an error if no frames
-/// were decoded. Receive-frame errors end the current drain loop and are not
-/// propagated by this implementation.
-///
-/// # Example
-///
-/// The CLI uses a 100-frame limit for this invocation:
-///
-/// ```text
-/// hdr-metadata movie.mkv 100
-/// ```
-pub fn probe(path: &Path, max_frames: usize) -> Result<HdrMetadata> {
-    ffmpeg_next::init()?;
-    // This affects all FFmpeg users in the process, not only this decoder.
-    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Error);
-    let mut input = format::input(path)?;
-    let stream = input
-        .streams()
-        .best(media::Type::Video)
-        .ok_or("No video stream found")?;
-    let stream_index = stream.index();
-    let context = codec::context::Context::from_parameters(stream.parameters())?;
-    let mut decoder = context.decoder().video()?;
+/// Returns an error if `ffprobe` is not installed or fails, or if the file does
+/// not contain a video stream with at least one intact frame.
+pub(crate) fn probe(video: &Path, max_frames: NonZeroUsize) -> Result<HdrMetadata> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-of", "json", "-show_streams", "-show_frames"])
+        // Unlike `v`, `V` excludes cover images.
+        .args(["-select_streams", "V:0"])
+        .args(["-read_intervals", &format!("%+#{max_frames}")])
+        // With `-i`, the filename may start with a hyphen.
+        .arg("-i")
+        .arg(video)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => anyhow::anyhow!("ffprobe was not found; it is part of FFmpeg"),
+            _ => anyhow::Error::new(error).context("failed to run ffprobe"),
+        })?;
+    let messages = String::from_utf8_lossy(&output.stderr);
+    let messages = messages.trim();
+    ensure!(
+        output.status.success(),
+        "ffprobe failed ({}):\n{messages}",
+        output.status
+    );
 
-    let mut hdr = HdrMetadata::empty();
-    // Preserve the decoder's stream-level color names. Even an "Unspecified"
-    // debug name replaces the updater's literal "unknown" sentinel.
-    hdr.color_space = format!("{:?}", decoder.color_space());
-    hdr.color_primaries = format!("{:?}", decoder.color_primaries());
-    hdr.color_transfer = format!("{:?}", decoder.color_transfer_characteristic());
-
-    let mut decoded = frame::Video::empty();
-    for (stream, packet) in input.packets() {
-        if stream.index() != stream_index {
-            continue;
+    let output: ProbeOutput = serde_json::from_slice(&output.stdout).context("unexpected output from ffprobe")?;
+    output.into_metadata().map_err(|error| {
+        // `ffprobe` succeeds even if it cannot decode anything, but says why.
+        if messages.is_empty() {
+            error
+        } else {
+            anyhow::anyhow!("{error}:\n{messages}")
         }
-        decoder.send_packet(&packet)?;
-        // A packet may yield several frames or require more input before any
-        // frame is available. Drain available frames before sending another one.
-        while decoder.receive_frame(&mut decoded).is_ok() {
-            hdr.update_from_frame(&decoded)?;
-            if hdr.complete() || hdr.frames_scanned >= max_frames {
-                return Ok(hdr);
-            }
-        }
-    }
-
-    // Flush delayed frames (for example, frames held for display reordering)
-    // after the demuxer stops yielding packets.
-    decoder.send_eof()?;
-    while decoder.receive_frame(&mut decoded).is_ok() {
-        hdr.update_from_frame(&decoded)?;
-        if hdr.complete() || hdr.frames_scanned >= max_frames {
-            break;
-        }
-    }
-    if hdr.frames_scanned == 0 {
-        return Err("No decoded video frames found".into());
-    }
-    Ok(hdr)
+    })
 }

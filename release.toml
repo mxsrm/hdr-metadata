@@ -1,6 +1,15 @@
+allow-branch = ["main"]
 sign-commit = true
 sign-tag = true
-push = false
+push = true
 publish = false
-release = false
-allow-branch = ["main"]
+pre-release-commit-message = "Bump {{crate_name}} v{{version}}"
+tag-message = "v{{version}}"
+# Hooks also run during dry runs, so only print the changelog entry then.
+pre-release-hook = ["sh", "-c", '''
+if [ "$DRY_RUN" = true ]; then
+    git cliff --unreleased --tag "v$NEW_VERSION" --strip all
+else
+    git cliff --unreleased --tag "v$NEW_VERSION" --prepend CHANGELOG.md
+fi
+''']
